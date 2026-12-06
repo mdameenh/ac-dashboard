@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AC Analytics · Practice</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="shell">
+  <aside class="rail">
+    <div class="brand"><div class="brand-mark">A</div><span>AC<span class="muted"> / </span>ANALYTICS</span></div>
+    <div class="rail-label">WORKSPACE</div>
+    <div class="nav-group"><button class="nav-item active"><span class="nav-dot"></span>Practice</button><div id="trackButtons" class="track-buttons" aria-label="Track selection"></div></div>
+    <div class="nav-group race-group"><button class="nav-item disabled" disabled><span class="nav-dot"></span>Race <small>SOON</small></button></div>
+    <div class="rail-bottom"><span class="live-dot"></span> LOCAL DATASET<br><span class="rail-sub">Static · no live telemetry</span></div>
+  </aside>
+  <main>
+    <header class="topbar"><div><div class="eyebrow">DRIVER ANALYTICS <span>/</span> PRACTICE</div><h1>Practice</h1></div><div class="top-right"><span class="status-pill"><i></i> SESSION ARCHIVE</span><span class="avatar">AC</span></div></header>
+    <section class="filters">
+      <label>DATE<select id="dateFilter"><option value="">All dates</option></select></label>
+      <label>CAR<select id="carFilter"><option value="">All cars</option></select></label>
+      <button id="clearFilters" class="clear-btn">Reset filters ↺</button>
+    </section>
+    <section class="stats" id="stats">
+      <article class="stat-card"><div class="stat-label">BEST LAP</div><div class="stat-value" id="bestLap">—</div><div class="stat-foot" id="bestMeta">Across selected sessions</div></article>
+      <article class="stat-card"><div class="stat-label">LAPS RECORDED</div><div class="stat-value" id="lapCount">—</div><div class="stat-foot">Valid retained laps</div></article>
+      <article class="stat-card"><div class="stat-label">TRACK</div><div class="stat-value stat-text" id="trackName">—</div><div class="stat-foot" id="sessionCount">— sessions</div></article>
+      <article class="stat-card"><div class="stat-label">LATEST IMPROVEMENT</div><div class="stat-value" id="improvement">—</div><div class="stat-foot">First to latest lap</div></article>
+    </section>
+    <section class="panel progression-panel"><div class="panel-head"><div><div class="section-kicker">OVERVIEW</div><h2>Lap progression</h2></div><div class="panel-note">Lower is faster <span class="legend-dot"></span> Lap time</div></div><div id="progression" class="progression-chart"></div></section>
+    <div class="session-track-row">
+    <section class="panel laps-panel">
+      <div class="panel-head"><div><div class="section-kicker">SESSION LOG</div><h2>Recorded laps <span id="lapHeadingCount" class="count-badge">0</span></h2></div><div class="small-muted">Select up to 3 laps to compare telemetry</div></div>
+      <div class="table-wrap"><table><thead><tr><th class="select-heading">COMPARE</th><th data-sort="number">LAP ↕</th><th data-sort="lap_time_ms">LAP TIME ↕</th><th>DELTA TO BEST</th><th data-sort="sector1">SECTOR 1 ↕</th><th data-sort="sector2">SECTOR 2 ↕</th><th data-sort="sector3">SECTOR 3 ↕</th><th data-sort="top_speed">TOP SPEED ↕</th><th data-sort="completed_at">COMPLETED ↕</th></tr></thead><tbody id="lapRows"></tbody></table></div>
+      <div id="lapPagination" class="lap-pagination"></div>
+      <div id="emptyState" class="empty" hidden>No laps match these filters.</div>
+    </section>
+    <section class="panel track-map-panel">
+      <div class="panel-head"><div><div class="section-kicker">TRACK POSITION</div><h2>Track map</h2></div><div class="small-muted" id="trackMapHint">Hover over the Speed plot to show your position</div></div>
+      <div id="trackMap" class="track-map" aria-label="Track map with current lap position"></div>
+    </section>
+    </div>
+    <section class="panel telemetry-panel">
+      <div class="panel-head telemetry-head"><div><div class="section-kicker">TELEMETRY ANALYSIS</div><h2 id="telemetryTitle">Lap telemetry</h2><p class="small-muted" id="telemetrySub">Select one or more laps in the session log.</p></div><span class="tag" id="selectedLapTag">NO LAP SELECTED</span></div>
+      <div id="lapTelemetryCards" class="lap-telemetry-cards"></div>
+      <div id="telemetryCharts" class="telemetry-stack"></div>
+    </section>
+    <footer><span>AC ANALYTICS <b>·</b> PRACTICE WORKSPACE</span><span id="dataFoot">Loading dataset…</span></footer>
+  </main>
+</div>
+<script src="app.js"></script>
+</body></html>
