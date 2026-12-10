@@ -1,3 +1,7 @@
+.venv/
 __pycache__/
 *.pyc
+
+# generated: `python scripts/build_index.py` (the workflow builds it for Pages)
+index.json
 _site/

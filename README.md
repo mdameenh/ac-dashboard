@@ -1,46 +1,56 @@
-# AC Dashboard — Practice (D1)
+# ac-dashboard
 
-Minimal static Assetto Corsa practice-lap dashboard. No backend, account, or runtime dependency.
+A static web dashboard for the laps recorded by `ac-recorder`. It is plain HTML, CSS and JavaScript
+with no framework and no backend: the data is JSON files in this repository, and publishing is a
+`git push`. Practice only for now; Race is marked "soon".
 
-## Run locally (Windows / PowerShell)
+The page shows a summary, lap progression, a sortable lap table with deltas and sector times, and
+telemetry charts (speed, throttle, brake, gear, steering, engine) for up to **three laps compared**
+over distance, with a shared cursor, live values, and the position on a track map. It works on a phone.
 
-From this repository root:
-
-```powershell
-py -3 scripts/build_index.py
-py -3 -m http.server 8000
-```
-
-Open `http://localhost:8000/site/`. Keep the server running while using the dashboard; opening `index.html` directly will not work because browsers block local JSON fetches.
-
-## Add new practice data
-
-Copy the recorder's practice session folder into `data/practice/` while preserving its date / track / session structure. Then rebuild:
+## Run locally
 
 ```powershell
-py -3 scripts/build_index.py
+. .\scripts\dev.ps1                  # creates .venv, installs requirements, activates it (leading dot!)
+python scripts\build_index.py        # validates data\ and writes index.json
+python -m http.server 8000           # then open http://localhost:8000/
 ```
 
-Commit and push. The GitHub Actions workflow validates the dataset, creates `index.json`, and deploys the static site to GitHub Pages.
-
-## Current scope
-
-- Practice tab only. Race is deliberately marked as coming later.
-- Session filters: date, track, car.
-- Best lap, lap count, session count, first-to-latest improvement, lap progression.
-- Lap table with deltas and sector times; lap detail panel.
-- Compare two laps using speed, throttle, brake, or RPM against distance.
-- Telemetry is loaded lazily; optional/missing channels are handled without breaking the page.
-
-## Data handling
-
-The supplied Spa / RSS Formula Hybrid 2026 practice session is included as the initial sample dataset. The dashboard only publishes files committed under `data/`. **GitHub Pages is publicly reachable**; do not push telemetry you want to keep private.
-
-## Validation
-
-```powershell
-py -3 scripts/build_index.py
-py -3 -m unittest discover -s tests -v
+```bash
+source scripts/dev.sh                # bash / WSL / Linux
 ```
 
-The index builder checks JSON parsing, schema version 1, practice/session consistency, duplicate session/lap IDs, required telemetry columns, sample count and row widths, lap times, and a 10 MB per-file ceiling. The recorder's canonical JSON Schema remains the source of truth; copy its schema into this repo and tighten validation when the canonical schema evolves.
+Opening `site/index.html` as a file does not work: browsers block `fetch` from `file://`. If PowerShell
+blocks the script: `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`.
+
+## Add laps and publish
+
+1. Copy the recorder's session folder(s) from its `data\` into this repo's `data\`, keeping the layout
+   `data\practice\<date>\<track>\session_<id>\` (`session.json` and the `lap_*.json` files).
+2. `python scripts\build_index.py` — fails with the file name if anything is wrong.
+3. `git add data` · `git commit` · `git push`. The workflow runs the tests, validates, and deploys to
+   GitHub Pages (Settings → Pages → Source: **GitHub Actions**, once).
+
+`index.json` is generated and not committed.
+
+**Everything under `data\` becomes public.** GitHub Pages sites are public even when the repository
+is private (unless your plan offers private Pages). Lap files contain the car, track and driving
+inputs; the recorder never stores the player name. Check what you commit.
+
+## How it fits together
+
+```
+data/      lap and session files from the recorder (published as they are)
+schema/    the recorder's JSON Schemas (copy; the recorder repo is the source of truth)
+scripts/   build_index.py (validate + index.json)   dev.ps1 / dev.sh (environment)
+site/      index.html  styles.css  app.js  fonts/   (the dashboard itself)
+tests/     python -m unittest discover -s tests
+```
+
+`build_index.py` checks every file against the schemas, the schema version (1), that laps belong to
+their session, unique ids, sample counts and row widths, the required channels and a 10 MB size limit.
+It also computes each lap's top speed so the page does not have to download every lap to fill the table.
+When the recorder's schema changes, copy its `schema\` folder here.
+
+The page loads `index.json` first and a lap file only when the lap is selected. Fonts (DM Sans, DM Mono,
+SIL Open Font License) are served from `site/fonts/`; the page makes no third-party requests.

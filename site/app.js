@@ -1,80 +1,591 @@
-const $ = id => document.getElementById(id);
-const BASE = location.pathname.endsWith('/site/') ? '../' : './';
-const state = {index:null,laps:[],selected:new Set(),loaded:new Map(),track:'',page:0,sortKey:'lap_time_ms',sortDir:'asc',topSpeeds:new Map()};
-let telemetryModels=[]; let cursorDistance=null;
-const PALETTE = ['#f0784f','#55d69a','#70b8f2','#b69af7','#e7bd65','#e58aab'];
+// AC Analytics dashboard: a static page that reads index.json (see scripts/build_index.py) and the lap
+// files it lists. No framework, no build step. Sections: helpers · data · filters · summary ·
+// lap table · telemetry (cards, charts, track map) · start-up.
+"use strict";
+
+// -- helpers ----------------------------------------------------------------------------------
+
+const $ = (id) => document.getElementById(id);
+const BASE = /\/site\/(index\.html)?$/.test(location.pathname) ? "../" : "./"; // local server vs Pages
+const PAGE_SIZE = 8;
+const MAX_COMPARE = 3;
+const LAP_COLORS = ["var(--lap-1)", "var(--lap-2)", "var(--lap-3)"];
+
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const words = (s) => (s || "–").replaceAll("_", " ").replace(/\b\w/g, (c) => c.toUpperCase()); // "ks_nordschleife" -> "Ks Nordschleife"
+const SVG = "http://www.w3.org/2000/svg";
+
+function fmtTime(ms) {
+  if (ms == null) return "–";
+  const m = Math.floor(ms / 60000);
+  const s = (ms % 60000) / 1000;
+  return `${m}:${s.toFixed(3).padStart(6, "0")}`;
+}
+function fmtShort(ms) { // axis labels: 2:03.9
+  const m = Math.floor(ms / 60000);
+  const s = (ms % 60000) / 1000;
+  return `${m}:${s.toFixed(1).padStart(4, "0")}`;
+}
+const fmtDelta = (ms) => (ms === 0 ? "Best" : `+${(ms / 1000).toFixed(3)}`);
+const fmtDate = (iso) => new Date(iso).toLocaleString(undefined, { year: "numeric", month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+/** Index of the point whose x is closest to `x` (points are sorted by x). */
+function nearest(points, x) {
+  if (!points.length) return null;
+  let lo = 0;
+  let hi = points.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid].x < x) lo = mid + 1; else hi = mid;
+  }
+  if (lo > 0 && Math.abs(points[lo - 1].x - x) < Math.abs(points[lo].x - x)) lo--;
+  return points[lo];
+}
+
+/** Round a lap's tick positions to a "nice" step so the labels do not crowd. */
+function niceStep(range, maxTicks, steps = [0.25, 0.5, 1, 2, 5, 10]) {
+  return steps.find((s) => range / s <= maxTicks) ?? steps[steps.length - 1];
+}
+
+// -- state and data ------------------------------------------------------------------------------
+
+const state = {
+  index: null,
+  laps: [],            // laps matching the filters
+  selected: [],        // lap ids, in selection order (this decides the colour)
+  page: 0,
+  sortKey: "lap_time_ms",
+  sortDir: "asc",
+  cache: new Map(),    // lap_id -> parsed lap file
+  defaults: { track: "" },
+};
+let telemetry = null;  // { laps, charts, track, max } for the current selection
+let cursor = null;     // distance in metres under the pointer, or null
+let renderToken = 0;
+
+async function loadLap(lap) {
+  if (state.cache.has(lap.lap_id)) return state.cache.get(lap.lap_id);
+  const res = await fetch(BASE + lap.file);
+  if (!res.ok) throw new Error(`Could not load ${lap.file}`);
+  const doc = await res.json();
+  state.cache.set(lap.lap_id, doc);
+  return doc;
+}
+
+// -- filters -------------------------------------------------------------------------------------
+
+function fillSelect(id, values, allLabel, value) {
+  const el = $(id);
+  const unique = [...new Set(values.filter(Boolean))].sort();
+  el.innerHTML = `<option value="">${esc(allLabel)}</option>` + unique.map((v) => `<option value="${esc(v)}">${esc(words(v))}</option>`).join("");
+  el.value = value ?? "";
+}
+
+function matchingSessions() {
+  const track = $("trackFilter").value;
+  const date = $("dateFilter").value;
+  const car = $("carFilter").value;
+  return state.index.sessions.filter((s) =>
+    (!track || s.track === track) && (!date || s.started_at.slice(0, 10) === date) && (!car || s.car === car));
+}
+
+function resetFilters() {
+  $("trackFilter").value = state.defaults.track;
+  $("dateFilter").value = "";
+  $("carFilter").value = "";
+}
+
+// -- summary ---------------------------------------------------------------------------------------
+
+function renderSummary(sessions, laps) {
+  const best = laps.length ? Math.min(...laps.map((l) => l.lap_time_ms)) : null;
+  const bestLap = laps.find((l) => l.lap_time_ms === best);
+  $("bestLap").textContent = fmtTime(best);
+  $("bestMeta").textContent = bestLap ? `Lap ${bestLap.number} · ${words(bestLap.car)}` : " ";
+  $("lapCount").textContent = laps.length;
+  $("sessionCount").textContent = `${sessions.length} session${sessions.length === 1 ? "" : "s"}`;
+  const tracks = [...new Set(laps.map((l) => l.track))];
+  $("trackName").textContent = tracks.map(words).join(", ") || "–";
+  const cars = [...new Set(laps.map((l) => l.car))];
+  $("carName").textContent = cars.map(words).join(", ") || " ";
+
+  const chrono = chronological(laps);
+  let text = "–";
+  if (chrono.length > 1) {
+    const gain = chrono[0].lap_time_ms - chrono[chrono.length - 1].lap_time_ms;
+    text = `${gain >= 0 ? "−" : "+"}${Math.abs(gain / 1000).toFixed(3)}s`;
+  }
+  $("improvement").textContent = text;
+}
+
+const chronological = (laps) => [...laps].sort((a, b) => a.completed_at.localeCompare(b.completed_at));
+
+// -- lap table ---------------------------------------------------------------------------------------
+
+function sortValue(lap, key) {
+  if (key === "top_speed") return lap.top_speed_kmh ?? -Infinity;
+  if (key.startsWith("sector")) return lap.sector_times_ms?.[Number(key.slice(-1)) - 1] ?? Infinity;
+  return lap[key] ?? Infinity;
+}
+
+function sortedLaps() {
+  const dir = state.sortDir === "asc" ? 1 : -1;
+  return [...state.laps].sort((a, b) => {
+    const x = sortValue(a, state.sortKey);
+    const y = sortValue(b, state.sortKey);
+    return (typeof x === "string" ? x.localeCompare(y) : x - y) * dir;
+  });
+}
+
+function renderTable() {
+  const laps = state.laps;
+  const best = laps.length ? Math.min(...laps.map((l) => l.lap_time_ms)) : null;
+  const bestSector = [0, 1, 2].map((i) => {
+    const v = laps.map((l) => l.sector_times_ms?.[i]).filter((x) => x != null);
+    return v.length ? Math.min(...v) : null;
+  });
+  const ordered = sortedLaps();
+  const pages = Math.max(1, Math.ceil(ordered.length / PAGE_SIZE));
+  state.page = Math.min(state.page, pages - 1);
+  const first = state.page * PAGE_SIZE;
+
+  $("lapHeadingCount").textContent = laps.length;
+  $("emptyState").hidden = laps.length > 0;
+  $("lapRows").innerHTML = ordered.slice(first, first + PAGE_SIZE).map((lap) => {
+    const slot = state.selected.indexOf(lap.lap_id);
+    const sectors = [0, 1, 2].map((i) => {
+      const v = lap.sector_times_ms?.[i];
+      return `<td class="num col-sector ${v != null && v === bestSector[i] ? "is-best" : ""}">${v == null ? "–" : fmtTime(v)}</td>`;
+    }).join("");
+    return `<tr data-id="${esc(lap.lap_id)}" class="${slot >= 0 ? "is-selected" : ""}" ${slot >= 0 ? `style="--row-color:${LAP_COLORS[slot]}"` : ""}>
+      <td><input type="checkbox" aria-label="Compare lap ${esc(lap.number)}" ${slot >= 0 ? "checked" : ""}></td>
+      <td class="num">${String(lap.number).padStart(2, "0")}</td>
+      <td class="time ${lap.lap_time_ms === best ? "is-best" : ""}">${fmtTime(lap.lap_time_ms)}</td>
+      <td class="num ${lap.lap_time_ms === best ? "is-best" : ""}">${fmtDelta(lap.lap_time_ms - best)}</td>
+      ${sectors}
+      <td class="num col-extra">${lap.top_speed_kmh == null ? "–" : `${lap.top_speed_kmh.toFixed(1)} km/h`}</td>
+      <td class="col-extra">${esc(fmtDate(lap.completed_at))}</td></tr>`;
+  }).join("");
+
+  for (const th of document.querySelectorAll("th:has([data-sort])")) {
+    const active = th.querySelector("[data-sort]").dataset.sort === state.sortKey;
+    if (active) th.setAttribute("aria-sort", state.sortDir === "asc" ? "ascending" : "descending");
+    else th.removeAttribute("aria-sort");
+  }
+
+  const to = Math.min(first + PAGE_SIZE, ordered.length);
+  $("lapPagination").innerHTML = pages === 1
+    ? `<span>${ordered.length} lap${ordered.length === 1 ? "" : "s"}</span><span></span>`
+    : `<span>${first + 1}–${to} of ${ordered.length}</span>
+       <div><button type="button" id="prevPage" ${state.page === 0 ? "disabled" : ""}>← Prev</button>
+       <span>${state.page + 1} / ${pages}</span>
+       <button type="button" id="nextPage" ${state.page >= pages - 1 ? "disabled" : ""}>Next →</button></div>`;
+  const prev = $("prevPage");
+  const next = $("nextPage");
+  if (prev) prev.onclick = () => { state.page--; render(); };
+  if (next) next.onclick = () => { state.page++; render(); };
+}
+
+function toggleLap(id) {
+  const at = state.selected.indexOf(id);
+  if (at >= 0) {
+    state.selected.splice(at, 1);
+  } else if (state.selected.length >= MAX_COMPARE) {
+    $("selectionNote").textContent = `At most ${MAX_COMPARE} laps at once: untick one first.`;
+    return;
+  } else {
+    state.selected.push(id);
+  }
+  render();
+}
+
+// -- progression chart -----------------------------------------------------------------------------------
+
+function svgOpen(w, h, label) {
+  return `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" role="img" aria-label="${esc(label)}">`;
+}
+
+function renderProgression() {
+  const host = $("progression");
+  const laps = chronological(state.laps);
+  if (!laps.length) { host.innerHTML = '<div class="empty">No laps in this selection.</div>'; return; }
+
+  const W = Math.max(280, Math.floor(host.clientWidth));
+  const H = W < 480 ? 150 : 170;
+  const L = 52, R = 14, T = 12, B = 28;
+  const times = laps.map((l) => l.lap_time_ms);
+  let lo = Math.min(...times);
+  let hi = Math.max(...times);
+  if (hi - lo < 500) { lo -= 500; hi += 500; }
+  const pad = (hi - lo) * 0.15;
+  lo -= pad; hi += pad;
+  const x = (i) => L + (laps.length === 1 ? 0.5 : i / (laps.length - 1)) * (W - L - R);
+  const y = (v) => T + ((hi - v) / (hi - lo)) * (H - T - B);
+
+  let grid = "";
+  for (let i = 0; i < 4; i++) {
+    const v = lo + ((hi - lo) * i) / 3;
+    grid += `<line class="chart-grid" x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}"/><text class="axis-label" x="${L - 8}" y="${y(v) + 4}" text-anchor="end">${fmtShort(v)}</text>`;
+  }
+  const best = Math.min(...times);
+  const line = laps.map((l, i) => `${i ? "L" : "M"}${x(i).toFixed(1)} ${y(l.lap_time_ms).toFixed(1)}`).join("");
+  const dots = laps.map((l, i) => {
+    const colour = l.lap_time_ms === best ? "var(--good)" : "var(--accent)";
+    return `<circle data-id="${esc(l.lap_id)}" cx="${x(i)}" cy="${y(l.lap_time_ms)}" r="5" fill="${colour}" stroke="var(--surface)" stroke-width="2" style="cursor:pointer"><title>Lap ${l.number}: ${fmtTime(l.lap_time_ms)}</title></circle>`;
+  }).join("");
+  host.innerHTML = `${svgOpen(W, H, "Lap time progression")}${grid}<path d="${line}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round"/>${dots}
+    <text class="axis-label" x="${L}" y="${H - 6}">Lap ${laps[0].number}</text>
+    <text class="axis-label" x="${W - R}" y="${H - 6}" text-anchor="end">Lap ${laps[laps.length - 1].number}</text></svg>`;
+  host.querySelectorAll("circle").forEach((c) => c.addEventListener("click", () => toggleLap(c.dataset.id)));
+}
+
+// -- telemetry: definitions --------------------------------------------------------------------------------
+
+// scale: file value -> display value. auto: take the upper bound from the data, rounded up to `round`.
 const CHARTS = [
- {key:'speed_kmh',title:'Speed',unit:'km/h',scale:1,min:0,max:400,step:100,format:v=>Math.round(v)},
- {key:'throttle',title:'Throttle',unit:'%',scale:100,min:0,max:100,step:25,format:v=>Math.round(v)},
- {key:'brake',title:'Brake',unit:'%',scale:100,min:0,max:100,step:25,format:v=>Math.round(v)},
- {key:'gear',title:'Gear',unit:'gear',scale:1,min:0,max:8,step:1,format:v=>Math.round(v)},
- {key:'steering',title:'Steering',unit:'%',scale:100,min:-100,max:100,step:50,format:v=>Math.round(v)},
- {key:'rpm',title:'RPM',unit:'rpm',scale:1,min:0,max:15000,step:3000,format:v=>Math.round(v)}
+  { key: "speed_kmh", title: "Speed", unit: "km/h", min: 0, max: 400, round: 50, step: 100, auto: true },
+  { key: "throttle", title: "Throttle", unit: "%", scale: 100, min: 0, max: 100, step: 25, tick: (v) => `${v}%` },
+  { key: "brake", title: "Brake", unit: "%", scale: 100, min: 0, max: 100, step: 25, tick: (v) => `${v}%` },
+  { key: "gear", title: "Gear", unit: "", min: 0, max: 8, auto: true, round: 1, stepped: true, tick: (v) => (v === 0 ? "N" : v < 0 ? "R" : v) },
+  { key: "steering", title: "Steering", unit: "%", scale: 100, min: -100, max: 100, step: 50, tick: (v) => `${v}%` },
+  { key: "rpm", title: "Engine", unit: "rpm", min: 0, max: 15000, round: 1000, step: 2000, auto: true, tick: (v) => (v === 0 ? "0" : `${v / 1000}k`) },
 ];
-const fmt = ms => {if(ms==null)return '—';const m=Math.floor(ms/60000),s=(ms%60000)/1000;return `${m}:${s.toFixed(3).padStart(6,'0')}`};
-const deltaFmt = ms => ms===0?'BEST':`+${(ms/1000).toFixed(3)}s`;
-const title = s => (s||'—').replaceAll('_',' ');
-const localDate = iso => new Date(iso).toLocaleString(undefined,{year:'numeric',month:'short',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'});
-async function lapData(lap){if(state.loaded.has(lap.lap_id))return state.loaded.get(lap.lap_id);const r=await fetch(BASE+lap.file);if(!r.ok)throw Error(`Could not load ${lap.file}`);const d=await r.json();state.loaded.set(lap.lap_id,d);return d}
-function filteredSessions(){const date=$('dateFilter').value,car=$('carFilter').value;return state.index.sessions.filter(s=>(!date||s.started_at.slice(0,10)===date)&&(!state.track||s.track===state.track)&&(!car||s.car===car))}
-function populateFilter(id,values,label){const el=$(id),old=el.value;el.innerHTML=`<option value="">${label}</option>`+[...new Set(values.filter(Boolean))].sort().map(v=>`<option value="${v}">${title(v)}</option>`).join('');el.value=old}
-function renderTrackButtons(){const tracks=[...new Set(state.index.sessions.map(s=>s.track).filter(Boolean))].sort();$('trackButtons').innerHTML=tracks.map(t=>`<button class="nav-item track-item ${state.track===t?'active':''}" data-track="${t}"><span class="nav-dot"></span>${title(t)}</button>`).join('');$('trackButtons').querySelectorAll('button').forEach(b=>b.addEventListener('click',()=>{state.track=b.dataset.track;state.selected.clear();render()}));}
-function sortedLaps(){const a=[...state.laps];const key=state.sortKey; a.sort((x,y)=>{let av,bv;if(key==='top_speed'){av=state.topSpeeds.get(x.lap_id)??-Infinity;bv=state.topSpeeds.get(y.lap_id)??-Infinity}else if(key==='completed_at'){av=x.completed_at;bv=y.completed_at}else if(key.startsWith('sector')){const i=Number(key.slice(-1))-1;av=x.sector_times_ms?.[i]??Infinity;bv=y.sector_times_ms?.[i]??Infinity}else{av=x[key]??Infinity;bv=y[key]??Infinity}const cmp=typeof av==='string'?av.localeCompare(bv):av-bv;return cmp*(state.sortDir==='asc'?1:-1)});return a}
-function render(){
- const sessions=filteredSessions();state.laps=sessions.flatMap(s=>s.laps);const laps=state.laps,best=laps.length?Math.min(...laps.map(x=>x.lap_time_ms)):null;
- $('bestLap').textContent=fmt(best);const bestLap=laps.find(x=>x.lap_time_ms===best);$('bestMeta').textContent=bestLap?`${title(bestLap.track)} · ${title(bestLap.car)}`:'Across selected sessions';
- $('lapCount').textContent=laps.length;$('trackName').textContent=[...new Set(laps.map(x=>x.track))].map(title).join(', ')||'—';$('sessionCount').textContent=`${sessions.length} session${sessions.length===1?'':'s'}`;
- const chronological=[...laps].sort((a,b)=>a.completed_at.localeCompare(b.completed_at));const improvement=chronological.length>1?chronological[0].lap_time_ms-chronological[chronological.length-1].lap_time_ms:null;$('improvement').textContent=improvement===null?'—':`${improvement>0?'−':'+'}${Math.abs(improvement/1000).toFixed(3)}s`;
- const sectorBest=[0,1,2].map(i=>{const values=laps.map(l=>l.sector_times_ms?.[i]).filter(v=>v!=null);return values.length?Math.min(...values):null});
- $('lapHeadingCount').textContent=laps.length;$('emptyState').hidden=!!laps.length;
- if(!state.selected.size&&laps.length){const fastest=[...laps].sort((a,b)=>a.lap_time_ms-b.lap_time_ms)[0];state.selected.add(fastest.lap_id)}
- for(const id of [...state.selected])if(!laps.some(l=>l.lap_id===id))state.selected.delete(id);
- if(!state.selected.size&&laps.length)state.selected.add([...laps].sort((a,b)=>a.lap_time_ms-b.lap_time_ms)[0].lap_id);
- const ordered=sortedLaps(),pages=Math.max(1,Math.ceil(ordered.length/5));state.page=Math.min(state.page,pages-1);const visible=ordered.slice(state.page*5,state.page*5+5);
- $('lapRows').innerHTML=visible.map((l,i)=>{const delta=l.lap_time_ms-best,sectors=[0,1,2].map(j=>{const v=l.sector_times_ms?.[j];return `<td class="sector-mini ${v!=null&&v===sectorBest[j]?'sector-best':''}">${v==null?'—':fmt(v)}</td>`}).join('');const selected=state.selected.has(l.lap_id);return `<tr data-id="${l.lap_id}" class="${selected?'selected':''}"><td class="select-cell"><input type="checkbox" aria-label="Select lap ${l.number}" ${selected?'checked':''}></td><td>${String(l.number??i+1).padStart(2,'0')}</td><td class="time ${l.lap_time_ms===best?'best':''}">${fmt(l.lap_time_ms)}</td><td class="delta ${delta===0?'best-delta':''}">${deltaFmt(delta)}</td>${sectors}<td class="top-speed" data-speed-for="${l.lap_id}">${state.topSpeeds.has(l.lap_id)?state.topSpeeds.get(l.lap_id).toFixed(1)+' km/h':'…'}</td><td class="completed">${localDate(l.completed_at)}</td></tr>`}).join('');
- $('lapRows').querySelectorAll('tr').forEach(tr=>{const toggle=()=>toggleLap(tr.dataset.id);tr.addEventListener('click',e=>{if(e.target.tagName!=='INPUT')toggle()});tr.querySelector('input').addEventListener('change',toggle)});
- $('lapPagination').innerHTML=`<span>Showing ${ordered.length?state.page*5+1:0}–${Math.min((state.page+1)*5,ordered.length)} of ${ordered.length}</span><div><button id="prevPage" ${state.page===0?'disabled':''}>← Previous</button><span>Page ${state.page+1} / ${pages}</span><button id="nextPage" ${state.page>=pages-1?'disabled':''}>Next →</button></div>`;
- $('prevPage').onclick=()=>{state.page--;render()};$('nextPage').onclick=()=>{state.page++;render()};
- renderProgression(chronological);renderTrackButtons();
- for(const l of laps)if(!state.topSpeeds.has(l.lap_id))lapData(l).then(d=>{const i=d.columns.indexOf('speed_kmh');const top=i>=0?Math.max(...d.samples.map(r=>r[i]).filter(Number.isFinite)):null;if(top!=null)state.topSpeeds.set(l.lap_id,top);const cell=document.querySelector(`[data-speed-for="${l.lap_id}"]`);if(cell)cell.textContent=top==null?'—':`${top.toFixed(1)} km/h`;if(state.sortKey==='top_speed')render()}).catch(()=>{});
- syncSelection();renderTelemetry();
+
+/** One series per lap: points {x: metres, y: display value}, cut where the distance wraps (lap end). */
+function seriesFor(doc, cfg) {
+  const xi = doc.columns.indexOf("distance_m");
+  const yi = doc.columns.indexOf(cfg.key);
+  if (xi < 0 || yi < 0) return [];
+  const points = [];
+  let prev = -Infinity;
+  for (const row of doc.samples) {
+    const d = row[xi];
+    const v = row[yi];
+    if (!Number.isFinite(d)) continue;
+    if (d < prev - 100) break;
+    prev = d;
+    if (Number.isFinite(v)) points.push({ x: d, y: v * (cfg.scale ?? 1) });
+  }
+  return points;
 }
-function toggleLap(id){if(state.selected.has(id)){state.selected.delete(id)}else{if(state.selected.size>=3){$('telemetrySub').textContent='Maximum 3 laps can be selected at once. Deselect a lap to add another.';return}state.selected.add(id)}render()}
-function syncSelection(){ $('lapRows').querySelectorAll('tr').forEach(tr=>{const yes=state.selected.has(tr.dataset.id);tr.classList.toggle('selected',yes);tr.querySelector('input').checked=yes});const chosen=state.laps.filter(l=>state.selected.has(l.lap_id));$('telemetryTitle').textContent=chosen.length===1?`Lap ${chosen[0].number} telemetry`:`Lap comparison · ${chosen.length} laps`;$('telemetrySub').textContent=chosen.map(l=>`Lap ${l.number} · ${fmt(l.lap_time_ms)}`).join('  /  ')||'Select up to 3 laps in the session log.';$('selectedLapTag').textContent=chosen.length?`${chosen.length} LAP${chosen.length===1?'':'S'} SELECTED`:'NO LAP SELECTED'}
-function svgFrame(container,series,cfg,{xMax=null}={}){
- const available=series.filter(s=>s.points.length);if(!available.length){container.innerHTML='<div class="empty">Channel unavailable in the selected laps.</div>';return null}
- const W=1000,H=190,L=62,R=22,T=12,B=31,min=cfg.min,max=cfg.max,px=v=>L+(v/(xMax||1))*(W-L-R),py=v=>T+(max-v)/(max-min)*(H-T-B);
- let grid='';for(let v=min;v<=max+1e-8;v+=cfg.step){const yy=py(v);grid+=`<line x1="${L}" x2="${W-R}" y1="${yy}" y2="${yy}" class="chart-grid"/><text x="${L-11}" y="${yy+3}" text-anchor="end" class="axis-label">${cfg.key==='rpm'?(v/1000).toFixed(v%1000?1:0)+'k':cfg.key==='gear'?v:cfg.unit==='%'?`${v}%`:v}</text>`}
- const paths=available.map(s=>{const path=s.points.map((p,i)=>`${i?'L':'M'}${px(p.x).toFixed(2)},${py(p.y).toFixed(2)}`).join(' ');return `<path d="${path}" fill="none" stroke="${s.color}" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" opacity=".95"><title>Lap ${s.lap.number}</title></path>`}).join('');
- const xLabels=[0,.25,.5,.75,1].map(f=>{const x=L+f*(W-L-R);return `<text x="${x}" y="${H-8}" text-anchor="${f===0?'start':f===1?'end':'middle'}" class="axis-label">${((xMax||0)*f/1000).toFixed(f===0?0:1)} km</text>`}).join('');
- const legend=available.map(s=>`<span class="chart-legend-item"><i style="background:${s.color}"></i>Lap ${s.lap.number}</span>`).join('');
- container.innerHTML=`<div class="chart-legend">${legend}</div><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img"><g>${grid}</g>${paths}${xLabels}<g class="cursor-layer" visibility="hidden"><line class="cursor-line" x1="${L}" x2="${L}" y1="${T}" y2="${H-B}"/><g class="cursor-points"></g></g></svg>`;
- return {cfg,series:available,svg:container.querySelector('svg'),px,py,L,R,T,B,W,H,xMax};
+
+function buildModel(laps, docs) {
+  const maxDistance = Math.max(0, ...docs.map((d) => {
+    const i = d.columns.indexOf("distance_m");
+    return i < 0 ? 0 : Math.max(0, ...d.samples.map((r) => r[i]).filter(Number.isFinite));
+  }));
+  const charts = CHARTS.map((cfg) => {
+    const series = docs.map((doc, i) => ({ lap: laps[i], colour: LAP_COLORS[i], points: seriesFor(doc, cfg) }));
+    const top = Math.max(0, ...series.flatMap((s) => s.points.map((p) => p.y)));
+    const max = cfg.auto && top > 0 ? Math.max(cfg.round, Math.ceil(top / cfg.round) * cfg.round) : cfg.max;
+    return { cfg, series, min: cfg.min, max, step: cfg.step ?? (max > 6 ? 2 : 1) };
+  });
+  const maxOf = (key) => charts.find((c) => c.cfg.key === key)?.max;
+  const tracks = docs.map((doc) => trackOutline(doc));
+  return { laps, docs, charts, maxDistance, tracks, maxSpeed: maxOf("speed_kmh"), maxRpm: maxOf("rpm") };
 }
-function valueBar(label,value,max,unit,color,center=false){if(value==null)return `<div class="lap-metric"><div class="metric-top"><span class="metric-label">${label}</span><strong class="metric-blank">&nbsp;</strong></div><div class="meter-track"><span class="meter-fill" style="width:0%"></span></div><div class="metric-scale"><span>${center?'−100':'0'}</span><span>${center?'0':max+unit}</span><span>${center?'+100':''}</span></div></div>`;const pct=center?Math.min(50,Math.abs(value)/max*50):Math.max(0,Math.min(100,value/max*100));const fill=center?`<div class="meter-track steering-track"><span class="steering-fill ${value<0?'left':''}" style="width:${pct}%"></span></div>`:`<div class="meter-track"><span class="meter-fill" style="width:${pct}%;background:${color}"></span></div>`;return `<div class="lap-metric"><div class="metric-top"><span class="metric-label">${label}</span><strong>${center?(value>0?'+':'')+Math.round(value):Math.round(value)}<small>${unit}</small></strong></div>${fill}<div class="metric-scale"><span>${center?'−100':'0'}</span><span>${center?'0':max+unit}</span><span>${center?'+100':''}</span></div></div>`}
-function renderLapCards(loaded){$('lapTelemetryCards').innerHTML=loaded.map(({lap},i)=>{const color=PALETTE[i%PALETTE.length];return `<article class="lap-telemetry-card" data-lap-card="${lap.lap_id}" style="--lap-color:${color}"><div class="lap-card-heading"><div><span class="lap-card-kicker">LIVE TELEMETRY CURSOR</span><h3>Lap ${lap.number}</h3></div><div class="lap-card-time">${fmt(lap.lap_time_ms)}</div></div><div class="cursor-position">Move over the Speed plot to inspect this lap</div><div class="lap-gauges"><div data-gauge="speed"></div><div data-gauge="rpm"></div><div data-gauge="steering"></div></div><div class="lap-inputs"><div data-gauge="throttle"></div><div data-gauge="brake"></div><div class="gear-display"><span>GEAR</span><strong data-gauge="gear">—</strong></div></div></article>`}).join('')}
-function updateLapCards(distance){const pos=distance==null?'—':`${(distance/1000).toFixed(3)} km · ${Math.round(distance)} m`;$('lapTelemetryCards').querySelectorAll('.lap-telemetry-card').forEach(card=>{const id=card.dataset.lapCard,model=telemetryModels.find(m=>m.cfg.key==='speed_kmh'),series=model?.series.find(s=>s.lap.lap_id===id);if(!series)return;const get=key=>{const m=telemetryModels.find(x=>x.cfg.key===key),s=m?.series.find(x=>x.lap.lap_id===id);return s&&distance!=null?nearest(s.points,distance)?.y??null:null};const color=series.color;card.querySelector('.cursor-position').textContent=distance==null?'':pos;card.querySelector('[data-gauge="speed"]').innerHTML=valueBar('Speed',get('speed_kmh'),400,' km/h',color);card.querySelector('[data-gauge="rpm"]').innerHTML=valueBar('RPM',get('rpm'),15000,' rpm',color);card.querySelector('[data-gauge="steering"]').innerHTML=valueBar('Steering',get('steering'),100,'%',color,true);const t=get('throttle'),b=get('brake');card.querySelector('[data-gauge="throttle"]').innerHTML=`<div class="input-top"><span>Throttle</span><b>${t==null?'':Math.round(t)+'%'}</b></div><div class="meter-track"><span class="meter-fill throttle-fill" style="width:${Math.max(0,Math.min(100,t||0))}%"></span></div>`;card.querySelector('[data-gauge="brake"]').innerHTML=`<div class="input-top"><span>Brake</span><b>${b==null?'':Math.round(b)+'%'}</b></div><div class="meter-track"><span class="meter-fill brake-fill" style="width:${Math.max(0,Math.min(100,b||0))}%"></span></div>`;const gear=get('gear');card.querySelector('[data-gauge="gear"]').textContent=gear==null?'':Math.round(gear)})}
-function renderTrackMap(loaded){
- const host=$('trackMap');if(!loaded.length){host.innerHTML='<div class="empty">Select a lap to load the track map.</div>';return}
- const data=loaded[0].data,cols=data.columns,xi=cols.indexOf('world_x_m'),zi=cols.indexOf('world_z_m'),di=cols.indexOf('distance_m');
- if(xi<0||zi<0||di<0){host.innerHTML='<div class="empty">World-position channels are unavailable for this lap.</div>';return}
- const points=[];let prev=-Infinity;for(const row of data.samples){const d=row[di],x=row[xi],z=row[zi];if(![d,x,z].every(Number.isFinite))continue;if(d<prev-100)break;prev=d;points.push({x:d,worldX:x,worldZ:z})}
- if(points.length<2){host.innerHTML='<div class="empty">Not enough position samples to draw this track.</div>';return}
- const W=1000,H=250,pad=34,minX=Math.min(...points.map(p=>p.worldX)),maxX=Math.max(...points.map(p=>p.worldX)),minZ=Math.min(...points.map(p=>p.worldZ)),maxZ=Math.max(...points.map(p=>p.worldZ));
- const sx=maxX-minX||1,sz=maxZ-minZ||1,scale=Math.min((W-pad*2)/sx,(H-pad*2)/sz),ox=(W-sx*scale)/2,oy=(H-sz*scale)/2;
- const xy=p=>({x:ox+(p.worldX-minX)*scale,y:H-(oy+(p.worldZ-minZ)*scale)});
- const path=points.map((p,i)=>{const q=xy(p);return `${i?'L':'M'}${q.x.toFixed(1)},${q.y.toFixed(1)}`}).join(' '),start=xy(points[0]);
- host.innerHTML=`<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="${title(loaded[0].lap.track)} circuit outline"><path class="track-map-glow" d="${path}"/><path class="track-map-line" d="${path}"/><circle class="track-map-start" cx="${start.x}" cy="${start.y}" r="5"/><circle id="trackMapDot" class="track-map-dot" cx="${start.x}" cy="${start.y}" r="8" visibility="hidden"/><text x="18" y="22" class="track-map-label">${title(loaded[0].lap.track)} · LAP ${loaded[0].lap.number}</text></svg>`;
- host._trackPoints=points;host._trackXY=xy;$('trackMapHint').textContent='Hover over the Speed plot to show your position';
+
+// -- telemetry: lap cards (live values under the cursor) ---------------------------------------------------
+
+const METERS = [
+  { key: "speed_kmh", label: "Speed", unit: "km/h", max: (m) => m.maxSpeed },
+  { key: "rpm", label: "Engine", unit: "rpm", max: (m) => m.maxRpm },
+  { key: "throttle", label: "Throttle", unit: "%", scale: 100, max: () => 100, cls: "throttle" },
+  { key: "brake", label: "Brake", unit: "%", scale: 100, max: () => 100, cls: "brake" },
+  { key: "steering", label: "Steering", unit: "%", scale: 100, max: () => 100, centered: true },
+  { key: "gear", label: "Gear", text: true },
+];
+
+function renderCards(model) {
+  $("lapTelemetryCards").innerHTML = model.laps.map((lap, i) => `
+    <article class="lap-card" data-lap="${esc(lap.lap_id)}" style="--lap-color:${LAP_COLORS[i]}">
+      <div class="lap-card-head"><h3>Lap ${esc(lap.number)}</h3><span class="lap-card-time">${fmtTime(lap.lap_time_ms)}</span></div>
+      <div class="cursor-position" data-pos></div>
+      <div class="meters">${METERS.map((m) => m.text
+        ? `<div class="meter-row"><span>${m.label}</span><span></span><b data-m="${m.key}">–</b></div>`
+        : `<div class="meter-row"><span>${m.label}</span><div class="meter ${m.cls || ""} ${m.centered ? "centered" : ""}">${m.centered ? '<span class="neg"></span><span class="pos"></span>' : "<span></span>"}</div><b data-m="${m.key}">–<small>${m.unit}</small></b></div>`).join("")}
+      </div>
+    </article>`).join("");
 }
-function updateTrackMap(distance){const host=$('trackMap'),dot=$('trackMapDot');if(!dot||!host._trackPoints)return;if(distance==null){dot.setAttribute('visibility','hidden');return}const p=nearest(host._trackPoints,distance);if(!p)return;const q=host._trackXY(p);dot.setAttribute('cx',q.x);dot.setAttribute('cy',q.y);dot.setAttribute('visibility','visible')}
-function renderProgression(laps){const el=$('progression');if(!laps.length){el.innerHTML='<div class="empty">No laps in this selection.</div>';return}const pts=laps.map((l,i)=>({x:i,y:l.lap_time_ms/1000}));const W=1000,H=150,L=58,R=22,T=12,B=28;let min=Math.min(...pts.map(p=>p.y)),max=Math.max(...pts.map(p=>p.y));if(max-min<.5){min-=.5;max+=.5}const pad=(max-min)*.16;min-=pad;max+=pad;const x=i=>L+(pts.length===1?.5:i/(pts.length-1))*(W-L-R),y=v=>T+(max-v)/(max-min)*(H-T-B);let grid='';for(let i=0;i<4;i++){const v=min+(max-min)*i/3,yy=y(v);grid+=`<line x1="${L}" x2="${W-R}" y1="${yy}" y2="${yy}" class="chart-grid"/><text x="${L-9}" y="${yy+3}" text-anchor="end" class="axis-label">${v.toFixed(1)}s</text>`}const line=pts.map((p,i)=>`${i?'L':'M'}${x(i)},${y(p.y)}`).join(' ');const dots=pts.map((p,i)=>`<circle cx="${x(i)}" cy="${y(p.y)}" r="4" fill="#f0784f" stroke="#11161d" stroke-width="2"><title>Lap ${laps[i].number}: ${fmt(laps[i].lap_time_ms)}</title></circle>`).join('');el.innerHTML=`<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${grid}<path d="${line}" fill="none" stroke="#f0784f" stroke-width="2.2"/>${dots}<text x="${L}" y="${H-6}" class="axis-label">Lap ${laps[0].number}</text><text x="${W-R}" y="${H-6}" text-anchor="end" class="axis-label">Lap ${laps[laps.length-1].number}</text></svg>`}
-async function renderTelemetry(){const chosen=state.laps.filter(l=>state.selected.has(l.lap_id));const root=$('telemetryCharts'),cards=$('lapTelemetryCards');telemetryModels=[];if(!chosen.length){root.innerHTML='<div class="empty">Select up to 3 laps in the session log.</div>';cards.innerHTML='';return}root.innerHTML='';try{const loaded=await Promise.all(chosen.map(async(lap)=>({lap,data:await lapData(lap)})));renderLapCards(loaded);renderTrackMap(loaded);const maxDistance=Math.max(...loaded.map(({data})=>{const i=data.columns.indexOf('distance_m');return i<0?0:Math.max(...data.samples.map(r=>r[i]).filter(Number.isFinite))}));for(const cfg of CHARTS){const card=document.createElement('article');card.className='telemetry-chart-card';card.innerHTML=`<div class="chart-title-row"><span class="chart-title">${cfg.title}</span><span class="chart-unit">${cfg.unit} · distance</span></div><div class="telemetry-chart"></div>`;root.appendChild(card);const series=loaded.map(({lap,data},i)=>{const xi=data.columns.indexOf('distance_m'),yi=data.columns.indexOf(cfg.key);if(xi<0||yi<0)return {lap,color:PALETTE[i%PALETTE.length],points:[]};const points=[];let previousDistance=-Infinity;for(const row of data.samples){const distance=row[xi];if(!Number.isFinite(distance))continue;if(distance<previousDistance-100)break;previousDistance=distance;const value=row[yi];if(value!=null&&Number.isFinite(value))points.push({x:distance,y:value*cfg.scale});}return {lap,color:PALETTE[i%PALETTE.length],points}});const model=svgFrame(card.querySelector('.telemetry-chart'),series.map(s=>({...s,points:downsample(s.points)})),cfg,{xMax:maxDistance});if(model)telemetryModels.push({...model,series});}
- const speed=telemetryModels.find(m=>m.cfg.key==='speed_kmh');if(speed){speed.svg.style.cursor='crosshair';speed.svg.addEventListener('pointermove',e=>{const pt=speed.svg.createSVGPoint();pt.x=e.clientX;pt.y=e.clientY;const local=pt.matrixTransform(speed.svg.getScreenCTM().inverse());cursorDistance=Math.max(0,Math.min(maxDistance,((local.x-speed.L)/(speed.W-speed.L-speed.R))*maxDistance));updateCursor(cursorDistance)});speed.svg.addEventListener('pointerleave',()=>{cursorDistance=null;clearCursor()})}if(cursorDistance!=null)updateCursor(cursorDistance);else clearCursor();
- }catch(e){root.innerHTML=`<div class="empty">${e.message}</div>`}}
-function nearest(points,distance){let lo=0,hi=points.length-1;if(!points.length)return null;while(lo<hi){const mid=(lo+hi)>>1;if(points[mid].x<distance)lo=mid+1;else hi=mid;}if(lo>0&&Math.abs(points[lo-1].x-distance)<Math.abs(points[lo].x-distance))lo--;return points[lo]}
-function updateCursor(distance){for(const model of telemetryModels){const g=model.svg.querySelector('.cursor-layer');if(!g)continue;const p=model.px(distance);g.setAttribute('visibility','visible');g.querySelector('.cursor-line').setAttribute('x1',p);g.querySelector('.cursor-line').setAttribute('x2',p);g.querySelector('.cursor-points').innerHTML=model.series.map(s=>{const point=nearest(s.points,distance);return point?`<circle cx="${p}" cy="${model.py(point.y)}" r="4" fill="${s.color}" stroke="#080c10" stroke-width="1.5"/>`:''}).join('')}updateLapCards(distance);updateTrackMap(distance)}
-function clearCursor(){telemetryModels.forEach(m=>{const g=m.svg.querySelector('.cursor-layer');if(g)g.setAttribute('visibility','hidden')});updateLapCards(null);updateTrackMap(null)}
-function downsample(points,max=1100){if(points.length<=max)return points;const out=[];for(let i=0;i<max;i++)out.push(points[Math.round(i*(points.length-1)/(max-1))]);return out}
-async function init(){try{const r=await fetch(BASE+'index.json');if(!r.ok)throw Error('index.json not found. Run scripts/build_index.py first.');state.index=await r.json();state.track=[...new Set(state.index.sessions.map(s=>s.track).filter(Boolean))].sort()[0]||'';populateFilter('dateFilter',state.index.sessions.map(s=>s.started_at.slice(0,10)),'All dates');populateFilter('carFilter',state.index.sessions.map(s=>s.car),'All cars');['dateFilter','carFilter'].forEach(id=>$(id).addEventListener('change',()=>{state.selected.clear();render()}));$('clearFilters').onclick=()=>{['dateFilter','carFilter'].forEach(id=>$(id).value='');state.track='';state.selected.clear();render()};document.querySelectorAll('[data-sort]').forEach(th=>th.addEventListener('click',()=>{const key=th.dataset.sort;if(state.sortKey===key)state.sortDir=state.sortDir==='asc'?'desc':'asc';else{state.sortKey=key;state.sortDir=key==='completed_at'?'desc':'asc'}state.page=0;render()}));render();$('dataFoot').textContent=`${state.index.laps.length} laps · index generated ${localDate(state.index.generated_at)}`;}catch(e){document.querySelector('main').innerHTML=`<div class="panel" style="margin-top:50px"><h2>Dashboard could not load</h2><p class="small-muted">${e.message}</p><p class="small-muted">From the repository root, run <code>python scripts/build_index.py</code>, then <code>python -m http.server 8000</code>.</p></div>`}}
+
+function updateCards(model, distance) {
+  model.laps.forEach((lap, i) => {
+    const card = document.querySelector(`[data-lap="${CSS.escape(lap.lap_id)}"]`);
+    if (!card) return;
+    card.querySelector("[data-pos]").textContent = distance == null ? "Hover or touch a chart to read values" : `${(distance / 1000).toFixed(3)} km · ${Math.round(distance)} m`;
+    for (const m of METERS) {
+      const chart = model.charts.find((c) => c.cfg.key === m.key);
+      const p = distance == null || !chart ? null : nearest(chart.series[i].points, distance);
+      const out = card.querySelector(`[data-m="${m.key}"]`);
+      const value = p ? p.y : null;
+      if (m.text) { out.textContent = value == null ? "–" : (Math.round(value) === 0 ? "N" : Math.round(value)); continue; }
+      out.innerHTML = `${value == null ? "–" : Math.round(value)}<small>${m.unit}</small>`;
+      const max = m.max(model) || 1;
+      const fills = out.parentElement.querySelectorAll(".meter span");
+      if (m.centered) {
+        const half = value == null ? 0 : Math.min(50, (Math.abs(value) / max) * 50);
+        fills[0].style.width = `${value != null && value < 0 ? half : 0}%`;
+        fills[1].style.width = `${value != null && value > 0 ? half : 0}%`;
+      } else {
+        fills[0].style.width = `${value == null ? 0 : Math.max(0, Math.min(100, (value / max) * 100))}%`;
+      }
+    }
+  });
+}
+
+// -- telemetry: charts --------------------------------------------------------------------------------------
+
+function renderChartCards(model) {
+  const root = $("telemetryCharts");
+  root.innerHTML = "";
+  const legend = model.laps.map((l, i) => `<span><i style="background:${LAP_COLORS[i]}"></i>Lap ${esc(l.number)}</span>`).join("");
+  for (const chart of model.charts) {
+    const available = chart.series.some((s) => s.points.length);
+    const card = document.createElement("article");
+    card.className = "chart-card";
+    card.innerHTML = `<div class="chart-title-row"><span class="chart-title">${chart.cfg.title}</span><span class="chart-unit">${chart.cfg.unit ? `${chart.cfg.unit} · ` : ""}km</span></div>
+      ${available ? `<div class="chart-legend">${legend}</div><div class="chart-plot"></div>` : '<div class="empty">Not recorded for the selected laps.</div>'}`;
+    root.appendChild(card);
+    chart.plot = available ? card.querySelector(".chart-plot") : null;
+  }
+}
+
+function drawChart(model, chart, W) {
+  if (!chart.plot) return;
+  const { cfg, min, max, step } = chart;
+  const H = W < 480 ? 150 : 180;
+  const L = 50, R = 12, T = 8, B = 26;
+  const plotW = W - L - R;
+  const sx = (d) => L + (d / (model.maxDistance || 1)) * plotW;
+  const sy = (v) => T + ((max - v) / (max - min)) * (H - T - B);
+  chart.sx = sx; chart.L = L; chart.plotW = plotW;
+
+  let grid = "";
+  for (let v = min; v <= max + 1e-9; v += step) {
+    const label = cfg.tick ? cfg.tick(v) : v;
+    grid += `<line class="chart-grid" x1="${L}" x2="${W - R}" y1="${sy(v)}" y2="${sy(v)}"/><text class="axis-label" x="${L - 8}" y="${sy(v) + 4}" text-anchor="end">${label}</text>`;
+  }
+  const km = model.maxDistance / 1000;
+  const xStep = niceStep(km, Math.max(3, Math.floor(plotW / 60)));
+  for (let t = 0; t <= km + 1e-9; t += xStep) {
+    grid += `<line class="chart-grid" x1="${sx(t * 1000)}" x2="${sx(t * 1000)}" y1="${T}" y2="${H - B}"/><text class="axis-label" x="${sx(t * 1000)}" y="${H - 7}" text-anchor="${t === 0 ? "start" : "middle"}">${+t.toFixed(2)}</text>`;
+  }
+  const paths = chart.series.filter((s) => s.points.length).map((s) => {
+    const stride = !cfg.stepped && s.points.length > plotW * 2 ? Math.floor(s.points.length / (plotW * 1.5)) : 1;
+    let d = "";
+    for (let i = 0; i < s.points.length; i += stride) {
+      const p = s.points[i];
+      const px = sx(p.x).toFixed(1);
+      const py = sy(p.y).toFixed(1);
+      d += i === 0 ? `M${px} ${py}` : cfg.stepped ? `H${px}V${py}` : `L${px} ${py}`;
+    }
+    return `<path class="line" d="${d}" style="stroke:${s.colour}"><title>Lap ${s.lap.number}</title></path>`;
+  }).join("");
+  const dots = chart.series.map((s) => `<circle class="cursor-dot" r="4.5" fill="${s.colour}" stroke="var(--bg)" stroke-width="2" visibility="hidden"/>`).join("");
+
+  chart.plot.innerHTML = `${svgOpen(W, H, `${cfg.title} against distance`)}${grid}${paths}
+    <line class="cursor-line" y1="${T}" y2="${H - B}" visibility="hidden"/>${dots}
+    <rect class="hit" x="${L}" y="${T}" width="${plotW}" height="${H - T - B}" fill="transparent"/></svg>`;
+  chart.svg = chart.plot.querySelector("svg");
+  chart.sy = sy;
+
+  const hit = chart.svg.querySelector(".hit");
+  const at = (e) => {
+    const box = chart.svg.getBoundingClientRect();
+    const px = ((e.clientX - box.left) * W) / box.width;
+    return Math.max(0, Math.min(model.maxDistance, ((px - L) / plotW) * model.maxDistance));
+  };
+  hit.addEventListener("pointermove", (e) => setCursor(at(e)));
+  hit.addEventListener("pointerdown", (e) => setCursor(at(e)));
+  hit.addEventListener("pointerleave", (e) => { if (e.pointerType === "mouse") setCursor(null); });
+}
+
+// -- telemetry: track map -------------------------------------------------------------------------------------
+
+/** World positions of a lap as {x: distance, wx, wz}, or null if the lap has no position channels. */
+function trackOutline(doc) {
+  const xi = doc.columns.indexOf("world_x_m");
+  const zi = doc.columns.indexOf("world_z_m");
+  const di = doc.columns.indexOf("distance_m");
+  if (xi < 0 || zi < 0 || di < 0) return null;
+  const pts = [];
+  let prev = -Infinity;
+  for (const row of doc.samples) {
+    const [d, wx, wz] = [row[di], row[xi], row[zi]];
+    if (![d, wx, wz].every(Number.isFinite)) continue;
+    if (d < prev - 100) break;
+    prev = d;
+    pts.push({ x: d, wx, wz });
+  }
+  return pts.length > 1 ? pts : null;
+}
+
+function drawTrackMap(model) {
+  const host = $("trackMap");
+  const pts = model.tracks[0];
+  if (!pts) { host.innerHTML = '<div class="empty">No position data for this lap.</div>'; model.mapDots = []; return; }
+  const W = Math.max(200, Math.floor(host.clientWidth));
+  const H = Math.max(160, Math.floor(host.clientHeight));
+  const pad = 22;
+  const xs = pts.map((p) => p.wx);
+  const zs = pts.map((p) => p.wz);
+  const [minX, maxX, minZ, maxZ] = [Math.min(...xs), Math.max(...xs), Math.min(...zs), Math.max(...zs)];
+  const scale = Math.min((W - pad * 2) / (maxX - minX || 1), (H - pad * 2) / (maxZ - minZ || 1));
+  const ox = (W - (maxX - minX) * scale) / 2;
+  const oy = (H - (maxZ - minZ) * scale) / 2;
+  const project = (p) => ({ x: ox + (p.wx - minX) * scale, y: H - (oy + (p.wz - minZ) * scale) });
+  const d = pts.map((p, i) => { const q = project(p); return `${i ? "L" : "M"}${q.x.toFixed(1)} ${q.y.toFixed(1)}`; }).join("");
+  const start = project(pts[0]);
+  host.innerHTML = `${svgOpen(W, H, `${words(model.laps[0].track)} circuit outline`)}<path class="track-line" d="${d}"/>
+    <circle class="track-start" cx="${start.x}" cy="${start.y}" r="5"/>
+    ${model.laps.map((_, i) => `<circle class="track-dot" data-dot="${i}" r="7" fill="${LAP_COLORS[i]}" visibility="hidden"/>`).join("")}</svg>`;
+  model.project = project;
+}
+
+function updateMap(model, distance) {
+  for (let i = 0; i < model.laps.length; i++) {
+    const dot = $("trackMap").querySelector(`[data-dot="${i}"]`);
+    if (!dot) continue;
+    const pts = model.tracks[i];
+    const p = distance == null || !pts || !model.project ? null : nearest(pts, distance);
+    if (!p) { dot.setAttribute("visibility", "hidden"); continue; }
+    const q = model.project(p);
+    dot.setAttribute("cx", q.x);
+    dot.setAttribute("cy", q.y);
+    dot.setAttribute("visibility", "visible");
+  }
+}
+
+// -- telemetry: cursor and layout ------------------------------------------------------------------------------
+
+function setCursor(distance) {
+  cursor = distance;
+  if (!telemetry) return;
+  for (const chart of telemetry.charts) {
+    if (!chart.svg) continue;
+    const line = chart.svg.querySelector(".cursor-line");
+    const dots = chart.svg.querySelectorAll(".cursor-dot");
+    if (distance == null) {
+      line.setAttribute("visibility", "hidden");
+      dots.forEach((d) => d.setAttribute("visibility", "hidden"));
+      continue;
+    }
+    const x = chart.sx(distance);
+    line.setAttribute("x1", x);
+    line.setAttribute("x2", x);
+    line.setAttribute("visibility", "visible");
+    chart.series.forEach((s, i) => {
+      const p = nearest(s.points, distance);
+      if (!p) { dots[i].setAttribute("visibility", "hidden"); return; }
+      dots[i].setAttribute("cx", x);
+      dots[i].setAttribute("cy", chart.sy(p.y));
+      dots[i].setAttribute("visibility", "visible");
+    });
+  }
+  updateCards(telemetry, distance);
+  updateMap(telemetry, distance);
+}
+
+/** Draw everything that depends on the width of its container (first draw and after a resize). */
+function drawSized() {
+  renderProgression();
+  if (!telemetry) return;
+  const width = Math.max(260, Math.floor($("telemetryCharts").clientWidth) - 30);
+  for (const chart of telemetry.charts) drawChart(telemetry, chart, width);
+  drawTrackMap(telemetry);
+  setCursor(cursor);
+}
+
+async function renderTelemetry() {
+  const token = ++renderToken;
+  const chosen = state.selected.map((id) => state.laps.find((l) => l.lap_id === id)).filter(Boolean);
+  telemetry = null;
+  $("telemetryTitle").textContent = chosen.length === 1 ? `Lap ${chosen[0].number}` : chosen.length ? `Comparing ${chosen.length} laps` : "Lap telemetry";
+  $("telemetrySub").textContent = chosen.map((l) => `Lap ${l.number} · ${fmtTime(l.lap_time_ms)}`).join("   ") || "Select a lap in the session log.";
+  $("selectedLapTag").textContent = chosen.length ? `${chosen.length} lap${chosen.length === 1 ? "" : "s"} selected` : "No lap selected";
+  if (!chosen.length) {
+    $("lapTelemetryCards").innerHTML = "";
+    $("telemetryCharts").innerHTML = '<div class="empty">Select a lap in the session log.</div>';
+    $("trackMap").innerHTML = "";
+    return;
+  }
+  try {
+    const docs = await Promise.all(chosen.map(loadLap));
+    if (token !== renderToken) return; // the selection changed while loading
+    telemetry = buildModel(chosen, docs);
+    renderCards(telemetry);
+    renderChartCards(telemetry);
+    drawSized();
+  } catch (err) {
+    if (token === renderToken) $("telemetryCharts").innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+  }
+}
+
+// -- render and start-up ----------------------------------------------------------------------------------------
+
+function render() {
+  const sessions = matchingSessions();
+  state.laps = sessions.flatMap((s) => s.laps);
+  state.selected = state.selected.filter((id) => state.laps.some((l) => l.lap_id === id));
+  if (!state.selected.length && state.laps.length) {
+    state.selected = [[...state.laps].sort((a, b) => a.lap_time_ms - b.lap_time_ms)[0].lap_id];
+  }
+  $("selectionNote").textContent = `Select up to ${MAX_COMPARE} laps to compare`;
+  renderSummary(sessions, state.laps);
+  renderTable();
+  renderProgression();
+  renderTelemetry();
+}
+
+function onFilterChange() {
+  state.selected = [];
+  state.page = 0;
+  render();
+}
+
+async function init() {
+  try {
+    const res = await fetch(BASE + "index.json");
+    if (!res.ok) throw new Error("index.json not found. Run: python scripts/build_index.py");
+    state.index = await res.json();
+    const sessions = state.index.sessions;
+    state.defaults.track = [...new Set(sessions.map((s) => s.track))].sort()[0] ?? "";
+    fillSelect("trackFilter", sessions.map((s) => s.track), "All tracks", state.defaults.track);
+    fillSelect("dateFilter", sessions.map((s) => s.started_at.slice(0, 10)), "All dates");
+    fillSelect("carFilter", sessions.map((s) => s.car), "All cars");
+    for (const id of ["trackFilter", "dateFilter", "carFilter"]) $(id).addEventListener("change", onFilterChange);
+    $("clearFilters").addEventListener("click", () => { resetFilters(); onFilterChange(); });
+
+    $("lapRows").addEventListener("click", (e) => {
+      const row = e.target.closest("tr");
+      if (!row) return;
+      if (e.target.tagName === "INPUT") e.preventDefault(); // the row toggles; avoid a double toggle
+      toggleLap(row.dataset.id);
+    });
+    document.querySelectorAll("[data-sort]").forEach((button) => button.addEventListener("click", () => {
+      const key = button.dataset.sort;
+      if (state.sortKey === key) state.sortDir = state.sortDir === "asc" ? "desc" : "asc";
+      else { state.sortKey = key; state.sortDir = key === "completed_at" || key === "top_speed" ? "desc" : "asc"; }
+      state.page = 0;
+      renderTable();
+    }));
+
+    let lastWidth = 0;
+    new ResizeObserver(() => {
+      const width = document.documentElement.clientWidth;
+      if (Math.abs(width - lastWidth) < 2) return;
+      lastWidth = width;
+      requestAnimationFrame(drawSized);
+    }).observe(document.documentElement);
+
+    $("dataFoot").textContent = `${state.index.laps.length} laps · updated ${fmtDate(state.index.generated_at)}`;
+    render();
+  } catch (err) {
+    document.querySelector("main").innerHTML = `<section class="panel" style="margin-top:32px"><h2>The dashboard could not load</h2>
+      <p class="note">${esc(err.message)}</p>
+      <p class="note">From the repository root run <code>python scripts/build_index.py</code> and then <code>python -m http.server 8000</code>, and open <code>http://localhost:8000/</code>.</p></section>`;
+  }
+}
+
 init();
