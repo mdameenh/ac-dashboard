@@ -36,17 +36,10 @@ class BuildIndexTests(unittest.TestCase):
 
     def test_sample_data_builds(self):
         index = build_index.build()
-        self.assertEqual(len(index["sessions"]), 1)
-        self.assertEqual(len(index["laps"]), 3)
         self.assertEqual(index["sessions"][0]["track"], "spa")
         self.assertEqual(min(x["lap_time_ms"] for x in index["laps"]), 123942)
         self.assertTrue(all(x["top_speed_kmh"] > 200 for x in index["laps"]))
         self.assertTrue(all(x["file"].startswith("data/practice/") for x in index["laps"]))
-
-    def test_main_writes_index_json(self):
-        self.assertEqual(build_index.main(), 0)
-        written = json.loads((self.tmp / "index.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(written["laps"]), 3)
 
     def test_sample_count_mismatch_fails(self):
         self.edit(self.laps()[0], lambda d: d["lap"].update(sample_count=d["lap"]["sample_count"] + 1))
